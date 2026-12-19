@@ -93,7 +93,12 @@ export const traverseAllFiles = (startPath, extensions) => {
       continue;
     }
     const filePath = path.join(startPath, file);
-    const stats = fs.statSync(filePath);
+    let stats;
+    try {
+      stats = fs.statSync(filePath);
+    } catch {
+      continue; // broken symlink or vanished file: skip, keep discovering
+    }
     if (stats.isDirectory()) {
       results.push(...traverseAllFiles(filePath, extensions));
     } else if (extensions.some((ext) => file.endsWith(ext))) {
@@ -160,6 +165,9 @@ const processDocuments = (docs) => {
   let currentSuite = null;
 
   for (const doc of docs) {
+    if (!doc) {
+      continue; // empty document, e.g. a trailing ---
+    }
     if (doc.file) {
       config.file = doc.file;
       config.group = doc.group || doc.name;
@@ -182,7 +190,10 @@ const processDocuments = (docs) => {
         currentSuite.mode = "class";
         currentSuite.constructorArgs = doc.constructorArgs || [];
       }
-    } else if (doc.case && currentSuite) {
+    } else if (doc.case) {
+      if (!currentSuite) {
+        throw new Error(`Case "${doc.case}" appears before any suite`);
+      }
       const testCase = {
         name: doc.case,
         mocks: doc.mocks || {},
@@ -192,6 +203,11 @@ const processDocuments = (docs) => {
       if (currentSuite.mode === "class") {
         testCase.executions = doc.executions || [];
       } else {
+        if (doc.in != null && !Array.isArray(doc.in)) {
+          throw new Error(
+            `Case "${doc.case}": "in" must be an array of arguments`,
+          );
+        }
         testCase.in = doc.in || [];
         // Only add 'out' if it's present in the doc
         if ("out" in doc) {
@@ -243,22 +259,36 @@ export const parseWithIncludes = (filePath) => {
   return processDocuments(flattenedDocs);
 };
 
+// Plain objects only: Date, RegExp, class instances etc. pass through
+// transforms untouched instead of being rebuilt from their entries.
+export const isPlainObject = (value) => {
+  if (!value || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
 /**
  * Recursively processes a value to convert "__undefined__" strings to actual undefined values
  * @param {any} value - The value to process (string, array, object, or primitive)
  * @returns {any} The processed value with "__undefined__" converted to undefined
  * @example
  * processUndefined("__undefined__") // returns undefined
- * processUndefined({ a: "__undefined__", b: [1, "__undefined__"] }) 
+ * processUndefined({ a: "__undefined__", b: [1, "__undefined__"] })
  * // returns { a: undefined, b: [1, undefined] }
  */
 export const processUndefined = (value) => {
   if (value === "__undefined__") return undefined;
   if (Array.isArray(value)) return value.map(processUndefined);
-  if (value && typeof value === "object") {
+  if (isPlainObject(value)) {
     const processed = {};
     for (const [key, val] of Object.entries(value)) {
-      processed[key] = processUndefined(val);
+      // defineProperty so a "__proto__" key stays an own property
+      Object.defineProperty(processed, key, {
+        value: processUndefined(val),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return processed;
   }

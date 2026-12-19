@@ -5,7 +5,7 @@
  */
 
 import { vi } from "vitest";
-import { processUndefined } from "./utils.js";
+import { isPlainObject, processUndefined } from "./utils.js";
 
 /**
  * Deep equality check for mock argument validation
@@ -15,6 +15,12 @@ import { processUndefined } from "./utils.js";
  */
 const deepEqual = (a, b) => {
   if (a === b) return true;
+  if (Number.isNaN(a) && Number.isNaN(b)) return true;
+  // Both Dates: compare by time. A Date against a plain object keeps the
+  // old key comparison, so `mtime: {}` in YAML still matches any Date.
+  if (a instanceof Date && b instanceof Date) {
+    return Object.is(a.getTime(), b.getTime());
+  }
   if (a == null || b == null) return false;
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
@@ -74,10 +80,16 @@ export const processMockReferences = (value, mockFunctions) => {
     return value.map((item) => processMockReferences(item, mockFunctions));
   }
 
-  if (value && typeof value === "object") {
+  if (isPlainObject(value)) {
     const processed = {};
     for (const [key, val] of Object.entries(value)) {
-      processed[key] = processMockReferences(val, mockFunctions);
+      // defineProperty so a "__proto__" key stays an own property
+      Object.defineProperty(processed, key, {
+        value: processMockReferences(val, mockFunctions),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return processed;
   }
