@@ -8,7 +8,11 @@ import path from "node:path";
 import yaml from "js-yaml";
 import { expect, test, describe } from "vitest";
 
-import { traverseAllFiles, parseWithIncludes, processUndefined } from "./utils.js";
+import {
+  traverseAllFiles,
+  parseWithIncludes,
+  processUndefined,
+} from "./utils.js";
 import {
   resolveMocks,
   processMockReferences,
@@ -87,6 +91,41 @@ const callNestedMethod = (obj, path, args = []) => {
 };
 
 /**
+ * Runs the `asserts` of one execution against its target object.
+ * Only the "eq" op is supported; anything else throws instead of
+ * silently passing without asserting anything.
+ * @param {Object} target - Object the assertions read from
+ * @param {Object[]} asserts - Assertions with `property`/`op`/`value`
+ *   or `method`/`in`/`out`
+ */
+export const runAssertions = async (target, asserts) => {
+  for (const assertion of asserts) {
+    if (assertion.property) {
+      if (assertion.op !== "eq") {
+        throw new Error(
+          `Unsupported assertion op "${assertion.op}" for property ` +
+            `"${assertion.property}" (only "eq" is supported)`,
+        );
+      }
+      const actualValue = getNestedProperty(target, assertion.property);
+      expect(actualValue).toEqual(processUndefined(assertion.value));
+    } else if (assertion.method) {
+      const result = await callNestedMethod(
+        target,
+        assertion.method,
+        assertion.in || [],
+      );
+      expect(result).toEqual(processUndefined(assertion.out));
+    } else {
+      throw new Error(
+        `Assertion must have a "property" or "method": ` +
+          JSON.stringify(assertion),
+      );
+    }
+  }
+};
+
+/**
  * File extensions that are recognized as YAML test files
  * @type {string[]}
  */
@@ -132,6 +171,9 @@ export const parseYamlDocuments = (yamlContent) => {
   let currentSuite = null;
 
   for (const doc of docs) {
+    if (!doc) {
+      continue; // empty document, e.g. a trailing ---
+    }
     if (doc.file) {
       config.file = doc.file;
       config.group = doc.group || doc.name;
@@ -154,7 +196,10 @@ export const parseYamlDocuments = (yamlContent) => {
         currentSuite.mode = "class";
         currentSuite.constructorArgs = doc.constructorArgs || [];
       }
-    } else if (doc.case && currentSuite) {
+    } else if (doc.case) {
+      if (!currentSuite) {
+        throw new Error(`Case "${doc.case}" appears before any suite`);
+      }
       const testCase = {
         name: doc.case,
         mocks: doc.mocks || {},
@@ -164,6 +209,11 @@ export const parseYamlDocuments = (yamlContent) => {
       if (currentSuite.mode === "class") {
         testCase.executions = doc.executions || [];
       } else {
+        if (doc.in != null && !Array.isArray(doc.in)) {
+          throw new Error(
+            `Case "${doc.case}": "in" must be an array of arguments`,
+          );
+        }
         testCase.in = doc.in || [];
         // Always preserve 'out' field if present (including when it's undefined)
         if ("out" in doc) {
@@ -290,33 +340,14 @@ const setupFunctionTests = (suite) => {
                   execInArg || [],
                 );
                 if (execExpectedOut !== undefined) {
-                  const processedExpectedOut = processUndefined(execExpectedOut);
+                  const processedExpectedOut =
+                    processUndefined(execExpectedOut);
                   expect(methodResult).toEqual(processedExpectedOut);
                 }
               }
 
-              // Run assertions
               if (asserts) {
-                for (const assertion of asserts) {
-                  if (assertion.property) {
-                    const actualValue = getNestedProperty(
-                      result,
-                      assertion.property,
-                    );
-                    if (assertion.op === "eq") {
-                      const processedValue = processUndefined(assertion.value);
-                      expect(actualValue).toEqual(processedValue);
-                    }
-                  } else if (assertion.method) {
-                    const assertResult = await callNestedMethod(
-                      result,
-                      assertion.method,
-                      assertion.in || [],
-                    );
-                    const processedOut = processUndefined(assertion.out);
-                    expect(assertResult).toEqual(processedOut);
-                  }
-                }
+                await runAssertions(result, asserts);
               }
             }
           }
@@ -376,38 +407,19 @@ const setupClassTests = (suite) => {
               ),
             ).rejects.toThrow(throws);
           } else {
-            const result = await callNestedMethod(instance, method, inArg || []);
+            const result = await callNestedMethod(
+              instance,
+              method,
+              inArg || [],
+            );
             if (expectedOut !== undefined) {
               const processedExpectedOut = processUndefined(expectedOut);
               expect(result).toEqual(processedExpectedOut);
             }
           }
 
-          // Run assertions
           if (asserts) {
-            for (const assertion of asserts) {
-              if (assertion.property) {
-                // Property assertion - supports nested properties like "user.profile.name"
-                const actualValue = getNestedProperty(
-                  instance,
-                  assertion.property,
-                );
-                if (assertion.op === "eq") {
-                  const processedValue = processUndefined(assertion.value);
-                  expect(actualValue).toEqual(processedValue);
-                }
-                // Add more operators as needed
-              } else if (assertion.method) {
-                // Method assertion - supports nested methods like "user.api.getData"
-                const result = await callNestedMethod(
-                  instance,
-                  assertion.method,
-                  assertion.in || [],
-                );
-                const processedOut = processUndefined(assertion.out);
-                expect(result).toEqual(processedOut);
-              }
-            }
+            await runAssertions(instance, asserts);
           }
         }
 
@@ -444,7 +456,7 @@ const setupClassTests = (suite) => {
  */
 export const injectFunctions = (module, originalTestConfig) => {
   const testConfig = structuredClone(originalTestConfig);
-  let functionUnderTest = module[testConfig.exportName || "default"];
+  const defaultFunction = module[testConfig.exportName || "default"];
 
   for (const suite of testConfig.suites) {
     for (const testCase of suite.cases) {
@@ -501,13 +513,13 @@ export const injectFunctions = (module, originalTestConfig) => {
       }
       suite.ClassUnderTest = exported;
     } else {
-      if (suite.exportName) {
-        functionUnderTest = module[suite.exportName];
-        if (!functionUnderTest) {
-          throw new Error(
-            `Export '${suite.exportName}' not found in module for suite '${suite.name}'`,
-          );
-        }
+      const functionUnderTest = suite.exportName
+        ? module[suite.exportName]
+        : defaultFunction;
+      if (suite.exportName && !functionUnderTest) {
+        throw new Error(
+          `Export '${suite.exportName}' not found in module for suite '${suite.name}'`,
+        );
       }
       for (const testCase of suite.cases) {
         testCase.functionUnderTest = functionUnderTest;

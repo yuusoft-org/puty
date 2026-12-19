@@ -42,7 +42,7 @@ export function putyPlugin() {
       // Generate a JS module that loads and runs this specific YAML file
       const transformedCode = `
 import { setupTestSuiteFromYaml } from 'puty';
-await setupTestSuiteFromYaml('${yamlDir}', '${path.basename(id)}');
+await setupTestSuiteFromYaml(${JSON.stringify(yamlDir)}, ${JSON.stringify(path.basename(id))});
 `;
 
       return {
